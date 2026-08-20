@@ -78,6 +78,45 @@ matching the `Seat`/`SeatMap` shape in `src/types.ts` works.
 | `groupSize`              | `number`                               | Number of seats needed together (`recommendForGroup`) |
 | `weights`                | `Partial<ScoringWeights>`              | Override the default importance of any axis (0 disables it) |
 
+## Chat agent (tools + verification loop)
+
+On top of the deterministic `SeatRecommendationAgent` there's an LLM-facing
+layer (built on the [Vercel AI SDK](https://ai-sdk.dev), Anthropic provider)
+that lets a model handle free-form conversation while staying grounded in
+real seat data:
+
+- **`buildSeatTools(seatMap)`** (`src/tools.ts`) exposes three tools to the
+  model: `recommendSeats`, `recommendSeatGroups`, and `verifySeats`. The
+  model can only learn about seats by calling these - it has no other way
+  to "see" the seat map.
+- **`verifySeatSelection`** (`src/verify.ts`) is the guardrail: given the
+  exact seat ID(s) the model is about to present, it independently re-runs
+  the same hard-constraint filtering used for candidate search (existence,
+  availability, budget, cabin class, accessibility, group adjacency) and
+  reports pass/fail with specific issues. It doesn't trust anything the
+  model claims about its own pick.
+- **`createSeatChatAgent(seatMap)`** (`src/chatAgent.ts`) wires this up via
+  `generateText`'s multi-step tool-calling loop (`stopWhen: stepCountIs(n)`)
+  and a system prompt that requires calling `verifySeats` on the final
+  seat(s) before answering - if verification fails, the model must search
+  again rather than presenting an unverified seat. `tests/chatAgent.test.ts`
+  exercises this end-to-end against a mocked model: search → an invalid
+  pick gets caught by `verifySeats` → the model self-corrects → a verified
+  seat is presented.
+
+```ts
+import { createSeatChatAgent, generateSeatMap } from "seat-recommendation-agent";
+
+const agent = createSeatChatAgent({ seatMap: generateSeatMap({ /* ... */ }) });
+const result = await agent.respond([{ role: "user", content: "aisle seat near the front, budget $80" }]);
+console.log(result.text);
+```
+
+Run `npm run chat` for an interactive terminal chat against the demo seat
+map (requires `ANTHROPIC_API_KEY`; copy `.env.example` to `.env` and set it,
+or export it directly). The programmatic tools/verification logic itself is
+fully unit-tested without needing an API key.
+
 ## Development
 
 ```bash
@@ -91,11 +130,17 @@ npm run dev        # run the CLI demo against a generated seat map
 
 ```
 src/
-  types.ts     Seat, SeatMap, UserPreferences, and scoring result types
-  scoring.ts    Per-seat scoring against a set of preferences
-  agent.ts      SeatRecommendationAgent: filtering + ranking + grouping
-  seatMap.ts    generateSeatMap() helper for building test/demo seat maps
-  cli.ts        Runnable demo
+  types.ts       Seat, SeatMap, UserPreferences, and scoring result types
+  scoring.ts     Per-seat scoring against a set of preferences
+  agent.ts       SeatRecommendationAgent: filtering + ranking + grouping
+  seatMap.ts     generateSeatMap() helper for building test/demo seat maps
+  verify.ts      Deterministic re-check of proposed seat IDs (the guardrail)
+  tools.ts       AI SDK tools (recommendSeats/recommendSeatGroups/verifySeats)
+  chatAgent.ts   LLM tool-calling + verification loop (generateText)
+  cli.ts         Runnable demo of the deterministic agent
+  chat-cli.ts    Interactive terminal chat against the LLM agent
 tests/
-  agent.test.ts
+  agent.test.ts       Scoring/filtering/grouping behavior
+  tools.test.ts       Tool wrappers + verification logic, no network needed
+  chatAgent.test.ts   Full tool-call + verification loop against a mocked model
 ```
